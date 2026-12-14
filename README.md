@@ -4,6 +4,49 @@ The kasa collection contains modules for automating [Kasa Smart](https://www.kas
 
 [Galaxy](https://galaxy.ansible.com/ui/repo/published/zjleblanc/kasa/) | [Changelog](CHANGELOG.md)
 
+## Requirements
+
+- Python >= 3.11 on the host running the modules
+- [python-kasa](https://github.com/python-kasa/python-kasa) 0.13.x (`pip install -r requirements.txt`)
+
+## Authentication
+
+Newer Kasa firmware and Tapo devices (KLAP/AES protocols) require your TP-Link cloud account credentials. Every module accepts `username` and `password`. Credentials are resolved in this order:
+
+1. `username` / `password` module parameters
+2. `KASA_USERNAME` / `KASA_PASSWORD` environment variables on the controller (e.g. injected by an Automation Controller credential)
+3. `KASA_USERNAME` / `KASA_PASSWORD` environment variables on the managed host
+
+Legacy devices that do not need authentication ignore these values.
+
+### Automation Controller / AWX credential type
+
+Run `playbooks/configure_credential_type.yml` (requires `ansible.controller`) or create a credential type manually with:
+
+Input configuration:
+```yaml
+fields:
+  - id: username
+    type: string
+    label: Username
+  - id: password
+    type: string
+    label: Password
+    secret: true
+required:
+  - username
+  - password
+```
+
+Injector configuration:
+```yaml
+env:
+  KASA_USERNAME: "{{ username }}"
+  KASA_PASSWORD: "{{ password }}"
+```
+
+Attach a credential of this type to your job template; tasks need no credential parameters.
+
 ## Content
 
 ### Modules

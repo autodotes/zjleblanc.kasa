@@ -1,12 +1,9 @@
 #!/usr/bin/python
 
-# Copyright: (c) 2018, Terry Jones <terry.jones@example.org>
+# Copyright: (c) 2022, Zach LeBlanc <zjleblanc3@gmail.com>
 # GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
 from __future__ import (absolute_import, division, print_function)
 __metaclass__ = type
-
-import asyncio
-from kasa import Discover, SmartDeviceException
 
 DOCUMENTATION = r'''
 ---
@@ -22,11 +19,10 @@ description: Use this module to automate Kasa smart devices in your home or busi
 
 options:
     target:
-        description: The target ip address for the smart device
+        description: The target ip address(es) for the smart device(s)
         required: true
         type: list
         elements: str
-        default: []
     state:
         description: The desired state of the smart device
         required: false
@@ -40,9 +36,14 @@ options:
         required: false
         type: str
     mac:
-        description: The smart device mac address.
+        description:
+            - The smart device mac address.
+            - Only supported by devices using the legacy IOT protocol.
         required: false
         type: str
+
+extends_documentation_fragment:
+    - zjleblanc.kasa.auth
 
 author:
     - Zach LeBlanc (@zjleblanc)
@@ -77,26 +78,106 @@ EXAMPLES = r'''
       - 192.168.0.101
       - 192.168.0.102
     state: disabled
+
+- name: Turn on a device that requires authentication
+  zjleblanc.kasa.smart_device:
+    target: 192.168.0.110
+    state: enabled
+    username: "{{ kasa_username }}"
+    password: "{{ kasa_password }}"
 '''
 
 RETURN = r'''
 smart_devices:
-    description: The target smart device info
+    description: The target smart device info, keyed by host
+    type: dict
+    returned: success
+not_found:
+    description: Targets that could not be reached
     type: list
-    returned: always
+    elements: str
+    returned: failure
 '''
 
-from ansible.module_utils.basic import AnsibleModule
-from ansible_collections.zjleblanc.kasa.plugins.module_utils.common import get_device_info
+import asyncio
 
-async def run_module():
-    # define available arguments/parameters a user can pass to the module
+from ansible.module_utils.basic import AnsibleModule
+from ansible_collections.zjleblanc.kasa.plugins.module_utils.common import (
+    KasaException,
+    check_kasa_lib,
+    connect_device,
+    disconnect_all,
+    get_device_info,
+    get_on_since,
+    kasa_auth_argument_spec,
+    kasa_auth_required_together,
+    set_power,
+)
+
+
+async def manage_devices(module, result):
+    alias = module.params['alias']
+    state = module.params['state']
+    mac = module.params['mac']
+    targets = module.params['target']
+
+    not_found = {}
+    smart_devices = {}
+    try:
+        for target in targets:
+            try:
+                dev = await connect_device(module, target)
+            except KasaException as e:
+                not_found[target] = str(e)
+                continue
+            if dev is None:
+                not_found[target] = 'No device responded'
+            else:
+                smart_devices[target] = dev
+
+        if not_found:
+            result['not_found'] = list(not_found)
+            return 'Failed to find at least one target: %s' % '; '.join('%s: %s' % kv for kv in not_found.items())
+
+        result['smart_devices'] = {}
+        for smart_device in smart_devices.values():
+            original_state = get_device_info(smart_device)
+
+            if mac and not hasattr(smart_device, 'set_mac'):
+                return 'Device %s does not support setting the mac address' % smart_device.host
+
+            if alias:
+                await smart_device.set_alias(alias)
+            if mac:
+                await smart_device.set_mac(mac)
+
+            if state == 'enabled':
+                await set_power(smart_device, True)
+            elif state == 'disabled':
+                await set_power(smart_device, False)
+
+            await smart_device.update()
+            current_state = get_device_info(smart_device)
+            result['smart_devices'][smart_device.host] = current_state
+            result['changed'] = result['changed'] or (original_state != current_state)
+            # Do not evaluate on_since as part of changed
+            current_state['on_since'] = get_on_since(smart_device)
+    except KasaException as e:
+        return 'Kasa device error: %s' % e
+    finally:
+        await disconnect_all(smart_devices.values())
+
+    return None
+
+
+def main():
     module_args = dict(
-        target=dict(type='list', required=True),
-        state=dict(type='str', required=False, default=None),
+        target=dict(type='list', elements='str', required=True),
+        state=dict(type='str', required=False, default=None, choices=['enabled', 'disabled', 'updated']),
         alias=dict(type='str', required=False, default=None),
-        mac=dict(type='str', required=False, default=None)
+        mac=dict(type='str', required=False, default=None),
     )
+    module_args.update(kasa_auth_argument_spec())
 
     result = dict(
         changed=False,
@@ -104,66 +185,25 @@ async def run_module():
 
     module = AnsibleModule(
         argument_spec=module_args,
+        required_together=kasa_auth_required_together(),
         supports_check_mode=True
     )
+    check_kasa_lib(module)
 
     if module.check_mode:
         module.exit_json(**result)
 
-    alias = module.params['alias']
-    state = module.params['state']
-    mac = module.params['mac']
     targets = module.params['target']
+    if not targets:
+        module.fail_json(msg='Must specify at least one target', **result)
+    if len(targets) > 1 and (module.params['alias'] or module.params['mac']):
+        module.fail_json(msg='Cannot set alias/mac for more than one device', **result)
 
-    if not len(targets):
-        module.fail_json('Must specify at least one target', **result)
-
-    if len(targets) > 1 and (alias or mac):
-        module.fail_json('Cannot set alias/mac for more than one device', **result)
-
-    not_found = []
-    smart_devices = {}
-    for target in targets:
-        try:
-            dev = await Discover.discover_single(target)
-            smart_devices[target] = dev
-        except SmartDeviceException:
-            not_found.append(target)
-
-    if len(not_found):
-        result['not_found'] = not_found
-        module.fail_json('Failed to find at least one target', **result)
-
-    result['smart_devices'] = {}
-    for target in smart_devices:
-        smart_device = smart_devices[target]
-        await smart_device.update()
-        original_state = get_device_info(smart_device)
-
-        if alias:
-            await smart_device.set_alias(alias)
-        if mac:
-            await smart_device.set_mac(mac)
-
-        if state:
-            if state == 'enabled':
-                await smart_device.turn_on()
-            elif state == 'disabled':
-                await smart_device.turn_off()
-
-        await smart_device.update()
-        current_state = get_device_info(smart_device)
-        result['smart_devices'][smart_device.host] = current_state
-        result['changed'] = result['changed'] or (original_state != current_state)
-        # Do not evaluate on_since as part of changed
-        result['smart_devices'][smart_device.host]['on_since'] = smart_device.on_since
-
+    error = asyncio.run(manage_devices(module, result))
+    if error:
+        module.fail_json(msg=error, **result)
     module.exit_json(**result)
 
 
-async def main():
-    await run_module()
-
-
 if __name__ == '__main__':
-    asyncio.run(main())
+    main()

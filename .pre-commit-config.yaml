@@ -28,7 +28,8 @@ repos:
       - id: detect-private-key
       - id: debug-statements
       - id: check-yaml
-        args: [--allow-multiple-documents]
+        # --unsafe: syntax-only parse so Ansible tags like !unsafe / !vault pass
+        args: [--unsafe]
       - id: check-json
       - id: check-toml
   - repo: https://github.com/gitleaks/gitleaks
