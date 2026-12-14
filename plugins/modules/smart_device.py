@@ -19,12 +19,48 @@ description: Use this module to automate Kasa smart devices in your home or busi
 
 options:
     target:
-        description: The target ip address(es) for the smart device(s)
-        required: true
+        description:
+            - The target ip address(es) for the smart device(s).
+            - Exactly one of O(target) or O(devices) is required.
+        required: false
         type: list
         elements: str
+    devices:
+        description:
+            - A list of devices to manage in a single task, each with its own desired settings.
+            - Devices are connected to and updated concurrently.
+            - Top-level O(state) is used as the default for entries that do not set it.
+            - Mutually exclusive with O(target), O(alias), and O(mac).
+        required: false
+        type: list
+        elements: dict
+        suboptions:
+            target:
+                description: The ip address of the smart device.
+                required: true
+                type: str
+            state:
+                description: The desired state of the smart device.
+                required: false
+                type: str
+                choices:
+                    - enabled
+                    - disabled
+                    - updated
+            alias:
+                description: The smart device alias (as shown in Kasa app).
+                required: false
+                type: str
+            mac:
+                description:
+                    - The smart device mac address.
+                    - Only supported by devices using the legacy IOT protocol.
+                required: false
+                type: str
     state:
-        description: The desired state of the smart device
+        description:
+            - The desired state of the smart device(s).
+            - When used with O(devices), the default for entries that do not set O(devices[].state).
         required: false
         type: str
         choices:
@@ -85,6 +121,16 @@ EXAMPLES = r'''
     state: enabled
     username: "{{ kasa_username }}"
     password: "{{ kasa_password }}"
+
+- name: Manage several devices with different settings in one task
+  zjleblanc.kasa.smart_device:
+    devices:
+      - target: 192.168.0.100
+        state: enabled
+      - target: 192.168.0.101
+        state: disabled
+      - target: 192.168.0.102
+        alias: "Porch Light"
 '''
 
 RETURN = r'''
@@ -115,22 +161,57 @@ from ansible_collections.zjleblanc.kasa.plugins.module_utils.common import (
 )
 
 
-async def manage_devices(module, result):
-    alias = module.params['alias']
-    state = module.params['state']
-    mac = module.params['mac']
-    targets = module.params['target']
+async def apply_device(smart_device, spec):
+    """Apply the desired settings in spec to a connected device.
+
+    Returns (current_state, changed).
+    """
+    alias = spec.get('alias')
+    mac = spec.get('mac')
+    state = spec.get('state')
+
+    if mac and not hasattr(smart_device, 'set_mac'):
+        raise ValueError('Device does not support setting the mac address')
+
+    original_state = get_device_info(smart_device)
+
+    if alias:
+        await smart_device.set_alias(alias)
+    if mac:
+        await smart_device.set_mac(mac)
+
+    if state == 'enabled':
+        await set_power(smart_device, True)
+    elif state == 'disabled':
+        await set_power(smart_device, False)
+
+    await smart_device.update()
+    current_state = get_device_info(smart_device)
+    changed = original_state != current_state
+    # Do not evaluate on_since as part of changed
+    current_state['on_since'] = get_on_since(smart_device)
+    return current_state, changed
+
+
+async def manage_devices(module, specs, result):
+    targets = [spec['target'] for spec in specs]
 
     not_found = {}
+    connected = []
     smart_devices = {}
     try:
-        for target in targets:
-            try:
-                dev = await connect_device(module, target)
-            except KasaException as e:
-                not_found[target] = str(e)
-                continue
-            if dev is None:
+        connections = await asyncio.gather(
+            *(connect_device(module, target) for target in targets),
+            return_exceptions=True,
+        )
+        # Track every live connection first so all of them get closed
+        connected.extend(d for d in connections if d is not None and not isinstance(d, BaseException))
+        for target, dev in zip(targets, connections):
+            if isinstance(dev, KasaException):
+                not_found[target] = str(dev)
+            elif isinstance(dev, BaseException):
+                raise dev
+            elif dev is None:
                 not_found[target] = 'No device responded'
             else:
                 smart_devices[target] = dev
@@ -139,40 +220,77 @@ async def manage_devices(module, result):
             result['not_found'] = list(not_found)
             return 'Failed to find at least one target: %s' % '; '.join('%s: %s' % kv for kv in not_found.items())
 
+        outcomes = await asyncio.gather(
+            *(apply_device(smart_devices[spec['target']], spec) for spec in specs),
+            return_exceptions=True,
+        )
+
         result['smart_devices'] = {}
-        for smart_device in smart_devices.values():
-            original_state = get_device_info(smart_device)
-
-            if mac and not hasattr(smart_device, 'set_mac'):
-                return 'Device %s does not support setting the mac address' % smart_device.host
-
-            if alias:
-                await smart_device.set_alias(alias)
-            if mac:
-                await smart_device.set_mac(mac)
-
-            if state == 'enabled':
-                await set_power(smart_device, True)
-            elif state == 'disabled':
-                await set_power(smart_device, False)
-
-            await smart_device.update()
-            current_state = get_device_info(smart_device)
+        errors = []
+        for spec, outcome in zip(specs, outcomes):
+            smart_device = smart_devices[spec['target']]
+            if isinstance(outcome, (KasaException, ValueError)):
+                errors.append('%s: %s' % (smart_device.host, outcome))
+                continue
+            if isinstance(outcome, BaseException):
+                raise outcome
+            current_state, changed = outcome
             result['smart_devices'][smart_device.host] = current_state
-            result['changed'] = result['changed'] or (original_state != current_state)
-            # Do not evaluate on_since as part of changed
-            current_state['on_since'] = get_on_since(smart_device)
+            result['changed'] = result['changed'] or changed
+
+        if errors:
+            return 'Kasa device error: %s' % '; '.join(errors)
     except KasaException as e:
         return 'Kasa device error: %s' % e
     finally:
-        await disconnect_all(smart_devices.values())
+        await disconnect_all(connected)
 
     return None
 
 
+def build_specs(module, result):
+    """Normalize the target/devices inputs into a list of per-device specs."""
+    params = module.params
+    if params['devices'] is not None:
+        defaults = dict(state=params['state'])
+        specs = []
+        for device in params['devices']:
+            spec = dict(defaults)
+            spec.update((k, v) for k, v in device.items() if v is not None)
+            specs.append(spec)
+        if not specs:
+            module.fail_json(msg='Must specify at least one device', **result)
+        targets = [spec['target'] for spec in specs]
+        duplicates = sorted(set(t for t in targets if targets.count(t) > 1))
+        if duplicates:
+            module.fail_json(msg='Duplicate targets in devices: %s' % ', '.join(duplicates), **result)
+        return specs
+
+    targets = params['target']
+    if not targets:
+        module.fail_json(msg='Must specify at least one target', **result)
+    if len(targets) > 1 and (params['alias'] or params['mac']):
+        module.fail_json(msg='Cannot set alias/mac for more than one device', **result)
+    return [
+        dict(target=target, state=params['state'], alias=params['alias'], mac=params['mac'])
+        for target in targets
+    ]
+
+
 def main():
     module_args = dict(
-        target=dict(type='list', elements='str', required=True),
+        target=dict(type='list', elements='str', required=False),
+        devices=dict(
+            type='list',
+            elements='dict',
+            required=False,
+            options=dict(
+                target=dict(type='str', required=True),
+                state=dict(type='str', required=False, choices=['enabled', 'disabled', 'updated']),
+                alias=dict(type='str', required=False),
+                mac=dict(type='str', required=False),
+            ),
+        ),
         state=dict(type='str', required=False, default=None, choices=['enabled', 'disabled', 'updated']),
         alias=dict(type='str', required=False, default=None),
         mac=dict(type='str', required=False, default=None),
@@ -186,6 +304,8 @@ def main():
     module = AnsibleModule(
         argument_spec=module_args,
         required_together=kasa_auth_required_together(),
+        required_one_of=[['target', 'devices']],
+        mutually_exclusive=[['target', 'devices'], ['devices', 'alias'], ['devices', 'mac']],
         supports_check_mode=True
     )
     check_kasa_lib(module)
@@ -193,13 +313,9 @@ def main():
     if module.check_mode:
         module.exit_json(**result)
 
-    targets = module.params['target']
-    if not targets:
-        module.fail_json(msg='Must specify at least one target', **result)
-    if len(targets) > 1 and (module.params['alias'] or module.params['mac']):
-        module.fail_json(msg='Cannot set alias/mac for more than one device', **result)
+    specs = build_specs(module, result)
 
-    error = asyncio.run(manage_devices(module, result))
+    error = asyncio.run(manage_devices(module, specs, result))
     if error:
         module.fail_json(msg=error, **result)
     module.exit_json(**result)

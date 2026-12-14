@@ -114,7 +114,29 @@ Examples:
             - 192.168.0.101
             - 192.168.0.102
         state: enabled
+
+    - name: Manage several devices with different settings in one task
+      zjleblanc.kasa.smart_device:
+        devices:
+          - target: 192.168.0.100
+            state: enabled
+          - target: 192.168.0.101
+            state: disabled
+          - target: 192.168.0.102
+            alias: Porch Light
+
+    - name: Manage devices by alias using discovery results
+      zjleblanc.kasa.smart_device:
+        devices: "{{ kasa_devices | zjleblanc.kasa.kasa_devices_to_targets(r_discovery.smart_devices) }}"
+      vars:
+        kasa_devices:
+          - name: Kitchen Lights
+            state: enabled
+          - name: Porch Light
+            state: disabled
 ```
+
+Use `devices` instead of looping over the module: the module runs once and connects to and updates all devices concurrently. Top-level `state` is used as the default for entries that omit it. `devices` is mutually exclusive with `target`, `alias`, and `mac`.
 
 Output:
 ```json
@@ -171,7 +193,22 @@ Examples:
         brightness: 50
         transition: 100
         state: enabled
+
+    - name: Set different brightness levels in one task
+      zjleblanc.kasa.smart_dimmer:
+        transition: 500
+        devices:
+          - target: 192.168.0.100
+            state: enabled
+            brightness: 80
+          - target: 192.168.0.101
+            state: enabled
+            brightness: 20
+          - target: 192.168.0.102
+            state: disabled
 ```
+
+As with `smart_device`, `devices` handles all dimmers concurrently in one module run. Top-level `state`, `brightness`, and `transition` are used as defaults for entries that omit them.
 
 Output:
 ```json

@@ -13,15 +13,10 @@
 
     - name: Manage devices
       block:
-        - name: Set smart device | {{ desired_state_desc[desired_state] }}
+        - name: Set smart device states
           zjleblanc.kasa.smart_device:
             # see filter plugin in ../plugins/filter/kasa.py
-            target: "{{ r_discovery.smart_devices | zjleblanc.kasa.kasa_host(device.name) }}"
-            state: "{{ device.state }}"
-          loop: "{{ kasa_devices }}"
-          loop_control:
-            loop_var: device
-            label: "{{ device.name }}-{{ device.state }}"
+            devices: "{{ kasa_devices | zjleblanc.kasa.kasa_devices_to_targets(r_discovery.smart_devices) }}"
           register: r_managed_devices
 
         - name: Display device state(s)
