@@ -134,6 +134,41 @@ Examples:
             state: enabled
           - name: Porch Light
             state: disabled
+
+    - name: Control one socket of a two-socket outdoor plug (EP40)
+      zjleblanc.kasa.smart_device:
+        target: 192.168.0.120
+        socket: Front Yard Lights   # socket alias, or 0-based index such as "1"
+        state: enabled
+
+    - name: Mix single plugs and individual sockets by alias
+      zjleblanc.kasa.smart_device:
+        devices: "{{ kasa_devices | zjleblanc.kasa.kasa_devices_to_targets(r_discovery.smart_devices) }}"
+      vars:
+        kasa_devices:
+          - name: Front Porch Lights   # HS200
+            state: enabled
+          - name: Front Yard Lights    # EP40 socket
+            state: enabled
+          - name: Front Yard Slot      # EP40 socket
+            state: disabled
+```
+
+Multi-socket devices (such as the EP40 outdoor plug or power strips) share one IP address. Use `socket` to control a single socket by its alias or 0-based index; without `socket`, the action applies to the whole device. `kasa_devices_to_targets` resolves socket aliases from `discover` results to `target` + `socket` automatically. Settings for sockets on the same device are applied in order over one connection, and the result has one entry per host with a `children` list showing each socket's state:
+
+```json
+"192.168.0.120": {
+    "alias": "Front Yard Plug",
+    "host": "192.168.0.120",
+    "model": "EP40(US)",
+    "on": true,
+    "type": "DeviceType.Strip",
+    "children": [
+        {"alias": "Front Yard Lights", "id": "<id>00", "index": 0, "on": true},
+        {"alias": "Front Yard Slot", "id": "<id>01", "index": 1, "on": false}
+    ],
+    ...
+}
 ```
 
 Use `devices` instead of looping over the module: the module runs once and connects to and updates all devices concurrently. Top-level `state` is used as the default for entries that omit it. `devices` is mutually exclusive with `target`, `alias`, and `mac`.

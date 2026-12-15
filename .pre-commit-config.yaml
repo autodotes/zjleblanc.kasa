@@ -3,8 +3,6 @@ ci:
   autoupdate_schedule: monthly
   autoupdate_commit_msg: "chore: pre-commit autoupdate"
   autofix_commit_msg: "chore: auto fixes from pre-commit hooks"
-  # .ansible-lint sets offline: true, so pre-commit.ci cannot install
-  # collection dependencies such as community.general and community.crypto.
   skip:
     - ansible-lint
 repos:

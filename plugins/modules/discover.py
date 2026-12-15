@@ -62,7 +62,9 @@ EXAMPLES = r'''
 
 RETURN = r'''
 smart_devices:
-    description: The discovered Kasa smart devices
+    description:
+      - The discovered Kasa smart devices.
+      - Multi-socket devices (e.g. EP40 outdoor plug, power strips) include a C(children) list with the alias, index, id, and on state of each socket.
     type: list
     elements: dict
     returned: always

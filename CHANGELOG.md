@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 
 - `devices` option on `smart_device` and `smart_dimmer` to manage a list of devices, each with its own settings (`state`, `alias`, `mac`, and for dimmers `brightness` / `transition`), in a single task instead of looping over the module. Top-level `state` / `brightness` / `transition` act as defaults for entries.
+- Multi-socket device support (e.g. EP40 outdoor plug, power strips). `discover` and `smart_device` return a `children` list for these devices, `smart_device` has a `socket` option (top level and per `devices` entry) to control one socket by alias or 0-based index, and `kasa_devices_to_targets` / `kasa_host` resolve socket aliases.
 - `kasa_devices_to_targets` filter that maps `[{name, ...}]` entries to `devices` entries using `discover` results.
 - `username` / `password` options on all modules for devices requiring authentication (KLAP/AES protocols), with a shared `auth` documentation fragment. Values fall back to `KASA_USERNAME` / `KASA_PASSWORD`, resolved from task parameters, then the controller environment (via action plugins), then the managed host.
 - Action plugins for `discover`, `smart_device`, and `smart_dimmer` that pass controller env credentials into the modules when the task omits them.

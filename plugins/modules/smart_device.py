@@ -30,7 +30,7 @@ options:
             - A list of devices to manage in a single task, each with its own desired settings.
             - Devices are connected to and updated concurrently.
             - Top-level O(state) is used as the default for entries that do not set it.
-            - Mutually exclusive with O(target), O(alias), and O(mac).
+            - Mutually exclusive with O(target), O(alias), O(mac), and O(socket).
         required: false
         type: list
         elements: dict
@@ -55,6 +55,14 @@ options:
                 description:
                     - The smart device mac address.
                     - Only supported by devices using the legacy IOT protocol.
+                    - Cannot be combined with O(devices[].socket).
+                required: false
+                type: str
+            socket:
+                description:
+                    - The socket to manage on a multi-socket device (e.g. EP40 outdoor plug, power strips).
+                    - Matched against the socket aliases first, then treated as a 0-based socket index.
+                    - When omitted, O(devices[].state) and O(devices[].alias) apply to the whole device.
                 required: false
                 type: str
     state:
@@ -75,6 +83,15 @@ options:
         description:
             - The smart device mac address.
             - Only supported by devices using the legacy IOT protocol.
+            - Cannot be combined with O(socket).
+        required: false
+        type: str
+    socket:
+        description:
+            - The socket to manage on a multi-socket device (e.g. EP40 outdoor plug, power strips).
+            - Matched against the socket aliases first, then treated as a 0-based socket index.
+            - When omitted, O(state) and O(alias) apply to the whole device.
+            - Only valid with a single O(target).
         required: false
         type: str
 
@@ -131,11 +148,23 @@ EXAMPLES = r'''
         state: disabled
       - target: 192.168.0.102
         alias: "Porch Light"
+
+- name: Control individual sockets of a two-socket outdoor plug (EP40)
+  zjleblanc.kasa.smart_device:
+    devices:
+      - target: 192.168.0.120
+        socket: "Front Yard Lights"
+        state: enabled
+      - target: 192.168.0.120
+        socket: "1"
+        state: disabled
 '''
 
 RETURN = r'''
 smart_devices:
-    description: The target smart device info, keyed by host
+    description:
+      - The target smart device info, keyed by host.
+      - Multi-socket devices include a C(children) list with the alias, index, id, and on state of each socket.
     type: dict
     returned: success
 not_found:
@@ -155,35 +184,49 @@ from ansible_collections.zjleblanc.kasa.plugins.module_utils.common import (
     disconnect_all,
     get_device_info,
     get_on_since,
+    get_socket,
     kasa_auth_argument_spec,
     kasa_auth_required_together,
     set_power,
 )
 
 
-async def apply_device(smart_device, spec):
-    """Apply the desired settings in spec to a connected device.
+async def apply_host(smart_device, specs):
+    """Apply the desired settings in specs, in order, to one connected device.
 
-    Returns (current_state, changed).
+    Specs with a socket apply to that socket of a multi-socket device; the rest
+    apply to the whole device. Returns (current_state, changed).
     """
-    alias = spec.get('alias')
-    mac = spec.get('mac')
-    state = spec.get('state')
-
-    if mac and not hasattr(smart_device, 'set_mac'):
-        raise ValueError('Device does not support setting the mac address')
+    # Validate everything before changing anything
+    resolved = []
+    for spec in specs:
+        socket = spec.get('socket')
+        mac = spec.get('mac')
+        if socket is not None:
+            if mac:
+                raise ValueError('Cannot set the mac address of a socket')
+            resolved.append((get_socket(smart_device, socket), spec))
+        else:
+            if mac and not hasattr(smart_device, 'set_mac'):
+                raise ValueError('Device does not support setting the mac address')
+            resolved.append((smart_device, spec))
 
     original_state = get_device_info(smart_device)
 
-    if alias:
-        await smart_device.set_alias(alias)
-    if mac:
-        await smart_device.set_mac(mac)
+    for target, spec in resolved:
+        alias = spec.get('alias')
+        mac = spec.get('mac')
+        state = spec.get('state')
 
-    if state == 'enabled':
-        await set_power(smart_device, True)
-    elif state == 'disabled':
-        await set_power(smart_device, False)
+        if alias:
+            await target.set_alias(alias)
+        if mac:
+            await target.set_mac(mac)
+
+        if state == 'enabled':
+            await set_power(target, True)
+        elif state == 'disabled':
+            await set_power(target, False)
 
     await smart_device.update()
     current_state = get_device_info(smart_device)
@@ -194,7 +237,11 @@ async def apply_device(smart_device, spec):
 
 
 async def manage_devices(module, specs, result):
-    targets = [spec['target'] for spec in specs]
+    # One connection per host; sibling sockets share it and are applied in order
+    specs_by_host = {}
+    for spec in specs:
+        specs_by_host.setdefault(spec['target'], []).append(spec)
+    targets = list(specs_by_host)
 
     not_found = {}
     connected = []
@@ -221,14 +268,14 @@ async def manage_devices(module, specs, result):
             return 'Failed to find at least one target: %s' % '; '.join('%s: %s' % kv for kv in not_found.items())
 
         outcomes = await asyncio.gather(
-            *(apply_device(smart_devices[spec['target']], spec) for spec in specs),
+            *(apply_host(smart_devices[target], specs_by_host[target]) for target in targets),
             return_exceptions=True,
         )
 
         result['smart_devices'] = {}
         errors = []
-        for spec, outcome in zip(specs, outcomes):
-            smart_device = smart_devices[spec['target']]
+        for target, outcome in zip(targets, outcomes):
+            smart_device = smart_devices[target]
             if isinstance(outcome, (KasaException, ValueError)):
                 errors.append('%s: %s' % (smart_device.host, outcome))
                 continue
@@ -260,19 +307,28 @@ def build_specs(module, result):
             specs.append(spec)
         if not specs:
             module.fail_json(msg='Must specify at least one device', **result)
-        targets = [spec['target'] for spec in specs]
-        duplicates = sorted(set(t for t in targets if targets.count(t) > 1))
+
+        keys = [(spec['target'], spec.get('socket')) for spec in specs]
+        duplicates = sorted(set(
+            target if socket is None else '%s (socket %s)' % (target, socket)
+            for target, socket in keys if keys.count((target, socket)) > 1
+        ))
         if duplicates:
             module.fail_json(msg='Duplicate targets in devices: %s' % ', '.join(duplicates), **result)
+        whole = set(target for target, socket in keys if socket is None)
+        mixed = sorted(whole & set(target for target, socket in keys if socket is not None))
+        if mixed:
+            module.fail_json(
+                msg='Targets listed both with and without a socket in devices: %s' % ', '.join(mixed), **result)
         return specs
 
     targets = params['target']
     if not targets:
         module.fail_json(msg='Must specify at least one target', **result)
-    if len(targets) > 1 and (params['alias'] or params['mac']):
-        module.fail_json(msg='Cannot set alias/mac for more than one device', **result)
+    if len(targets) > 1 and (params['alias'] or params['mac'] or params['socket'] is not None):
+        module.fail_json(msg='Cannot set alias/mac/socket for more than one device', **result)
     return [
-        dict(target=target, state=params['state'], alias=params['alias'], mac=params['mac'])
+        dict(target=target, state=params['state'], alias=params['alias'], mac=params['mac'], socket=params['socket'])
         for target in targets
     ]
 
@@ -289,11 +345,13 @@ def main():
                 state=dict(type='str', required=False, choices=['enabled', 'disabled', 'updated']),
                 alias=dict(type='str', required=False),
                 mac=dict(type='str', required=False),
+                socket=dict(type='str', required=False),
             ),
         ),
         state=dict(type='str', required=False, default=None, choices=['enabled', 'disabled', 'updated']),
         alias=dict(type='str', required=False, default=None),
         mac=dict(type='str', required=False, default=None),
+        socket=dict(type='str', required=False, default=None),
     )
     module_args.update(kasa_auth_argument_spec())
 
@@ -305,7 +363,7 @@ def main():
         argument_spec=module_args,
         required_together=kasa_auth_required_together(),
         required_one_of=[['target', 'devices']],
-        mutually_exclusive=[['target', 'devices'], ['devices', 'alias'], ['devices', 'mac']],
+        mutually_exclusive=[['target', 'devices'], ['devices', 'alias'], ['devices', 'mac'], ['devices', 'socket']],
         supports_check_mode=True
     )
     check_kasa_lib(module)

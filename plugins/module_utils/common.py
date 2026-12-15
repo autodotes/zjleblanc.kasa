@@ -99,7 +99,7 @@ def get_on_since(device):
 
 
 def get_device_info(device):
-    return {
+    info = {
         "alias": device.alias,
         "host": device.host,
         "model": device.model,
@@ -107,6 +107,39 @@ def get_device_info(device):
         "hw_info": device.hw_info,
         "on": device.is_on
     }
+    children = getattr(device, 'children', None)
+    if children:
+        info["children"] = [get_child_info(child, index) for index, child in enumerate(children)]
+    return info
+
+
+def get_child_info(child, index):
+    """Info for one socket of a multi-socket device (e.g. EP40, power strips)."""
+    return {
+        "alias": child.alias,
+        "index": index,
+        "id": child.device_id,
+        "on": child.is_on,
+    }
+
+
+def get_socket(device, socket):
+    """Resolve a socket of a multi-socket device by alias, or by 0-based index.
+
+    Aliases take precedence over indexes. Raises ValueError if the device has no
+    sockets or nothing matches.
+    """
+    children = list(getattr(device, 'children', None) or [])
+    if not children:
+        raise ValueError('Device does not have multiple sockets')
+    socket = str(socket)
+    for child in children:
+        if child.alias == socket:
+            return child
+    if socket.isdigit() and int(socket) < len(children):
+        return children[int(socket)]
+    raise ValueError('Socket "%s" not found; available sockets: %s' % (
+        socket, ', '.join('%d: %s' % (i, c.alias) for i, c in enumerate(children))))
 
 
 def get_dimmer_info(dimmer):
