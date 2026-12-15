@@ -24,9 +24,11 @@ build_ignore:
   - .github
   - .gitignore
   - .pre-commit-config.yaml
+  - .ruff_cache
   - .venv
   - .yamllint
   - ansible.cfg
+  - cliff.toml
   - collections
   - docs
   - pyproject.toml

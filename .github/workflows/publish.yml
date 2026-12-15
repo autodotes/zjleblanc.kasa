@@ -1,65 +1,147 @@
+---
 name: Publish collection
+
+on:
+  push:
+    branches:
+      - main
+    # Only release when shipped collection content or metadata changes.
+    # CHANGELOG.md, README.md, and CI files intentionally do not trigger.
+    paths:
+      - galaxy.yml
+      - meta/**
+      - plugins/**
+      - playbooks/**
+      - roles/**
+      - requirements.txt
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Compute the version and release notes without publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
-on:
-  workflow_dispatch:
-    secrets:
-      MY_PAH_TOKEN:
-        description: 'API token for Private Automation Hub'
-        required: false
-      MY_GALAXY_TOKEN:
-        description: 'API token for public Ansible Galaxy'
-        required: false
+# Serialize releases so two pushes never compute the same version.
+concurrency:
+  group: publish-collection
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      DRY_RUN: ${{ inputs.dry_run || false }}
     steps:
-      - name: checkout repo
-        uses: actions/checkout@v3
+      - name: Checkout repo
+        uses: actions/checkout@v4
         with:
+          # Branch tip (not the triggering SHA) so the CHANGELOG commit can be
+          # pushed even if an earlier queued run already released.
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
 
-      - name: Install python requirements
-        run: pip install ansible
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: substitute token for automation hub
-        id: inject-tokens
+      - name: Install tooling
+        run: pip install ansible-core "git-cliff>=2.6,<3"
+
+      - name: Determine next version
+        id: version
         run: |
-          cp ansible.cfg.publish ansible.cfg
-          sed -i "s/my_pah_token/$MY_PAH_TOKEN/1" ansible.cfg
-          sed -i "s/my_galaxy_token/$MY_GALAXY_TOKEN/1" ansible.cfg
-        env:
-          MY_PAH_TOKEN: ${{ secrets.MY_PAH_TOKEN }}
-          MY_GALAXY_TOKEN: ${{ secrets.MY_GALAXY_TOKEN }}
+          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || echo "v0.0.0")
+          next_tag=$(git cliff --bumped-version 2>/dev/null)
+          echo "Last release: $last_tag"
+          echo "Next release: ${next_tag:-<none>}"
 
-      - name: tag commit
-        id: tag-commit
-        run: ./.github/scripts/increment-tag.sh
-        shell: bash
+          if [ -z "$next_tag" ] || [ "$next_tag" = "$last_tag" ]; then
+            echo "No releasable commits since $last_tag; skipping."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$next_tag" >> "$GITHUB_OUTPUT"
+            echo "version=${next_tag#v}" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Set version
-        id: set-version
+      - name: Update changelog and release notes
+        if: steps.version.outputs.release == 'true'
         run: |
-          echo $NEW_VERSION
-          sed -i "s/0.0.0-semantic-version/$NEW_VERSION/1" galaxy.yml
+          ./.github/scripts/update-changelog.sh "$VERSION" "$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## ${TAG}"
+            echo
+            cat "$RUNNER_TEMP/release-notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
         env:
-          NEW_VERSION: ${{ env.NEW_VERSION }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
 
       - name: Build collection
-        id: build-collection
-        run: ansible-galaxy collection build .
-
-      # - name: Publish collection to Private Automation Hub
-      #   id: publish-pah
-      #   run: ansible-galaxy collection publish zjleblanc-kasa-$NEW_VERSION.tar.gz -s pah
-      #   env:
-      #     NEW_VERSION: ${{ env.NEW_VERSION }}
+        if: steps.version.outputs.release == 'true'
+        run: |
+          sed -i "s/^version: .*/version: ${VERSION}/" galaxy.yml
+          grep "^version: ${VERSION}$" galaxy.yml
+          ansible-galaxy collection build . --force
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
 
       - name: Publish collection to Galaxy
-        id: publish-galaxy
-        run: ansible-galaxy collection publish zjleblanc-kasa-$NEW_VERSION.tar.gz -s galaxy
+        if: steps.version.outputs.release == 'true' && env.DRY_RUN != 'true'
+        run: |
+          ansible-galaxy collection publish "zjleblanc-kasa-${VERSION}.tar.gz" \
+            --server https://galaxy.ansible.com/ \
+            --token "$GALAXY_TOKEN"
         env:
-          NEW_VERSION: ${{ env.NEW_VERSION }}
+          VERSION: ${{ steps.version.outputs.version }}
+          GALAXY_TOKEN: ${{ secrets.MY_GALAXY_TOKEN }}
+
+      # Private Automation Hub (uncomment and set MY_PAH_URL / MY_PAH_TOKEN):
+      # - name: Publish collection to Private Automation Hub
+      #   if: steps.version.outputs.release == 'true' && env.DRY_RUN != 'true'
+      #   run: |
+      #     ansible-galaxy collection publish "zjleblanc-kasa-${VERSION}.tar.gz" \
+      #       --server "$PAH_URL" --token "$PAH_TOKEN"
+      #   env:
+      #     VERSION: ${{ steps.version.outputs.version }}
+      #     PAH_URL: ${{ secrets.MY_PAH_URL }}
+      #     PAH_TOKEN: ${{ secrets.MY_PAH_TOKEN }}
+
+      - name: Commit changelog and tag release
+        if: steps.version.outputs.release == 'true' && env.DRY_RUN != 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # galaxy.yml keeps its placeholder version in git.
+          git checkout -- galaxy.yml
+          git add CHANGELOG.md
+          git commit -m "chore(release): ${TAG} [skip ci]"
+          git tag -a "$TAG" -m "Release ${TAG}"
+          git push --atomic origin "HEAD:${GITHUB_REF_NAME}" "$TAG"
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+
+      - name: Create GitHub release
+        if: steps.version.outputs.release == 'true' && env.DRY_RUN != 'true'
+        run: |
+          gh release create "$TAG" "zjleblanc-kasa-${VERSION}.tar.gz" \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Upload build artifact
+        if: steps.version.outputs.release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zjleblanc-kasa-${{ steps.version.outputs.version }}
+          path: |
+            zjleblanc-kasa-${{ steps.version.outputs.version }}.tar.gz
+            CHANGELOG.md
